@@ -226,6 +226,9 @@ async function playItem(item, queue, opts) {
   if (!item) return;
   // silent=true：只装载音源并把进度定位到记忆点，不自动出声，等用户自己点播放
   const silent = !!(opts && opts.silent);
+  // 断点续播的定位点只对「启动恢复那一次」有效。用户主动点歌/切歌必须从 0 开始，
+  // 否则 loadedmetadata 会拿上次的位置去定位新歌，表现为每首都从上次进度接着播。
+  if (!silent) state.restorePos = 0;
   state.current = item;
   // 每点一次歌都重新允许跨平台补源一次（补到的源会写回歌单，下次直接用）
   item._altTried = false;
@@ -1728,6 +1731,8 @@ const HIS_PAGE = 30;
 // 挂到 state 上，避免散落全局变量
 state.playlists = [];
 state.history = [];
+// 歌单/历史尚未从磁盘读入：这段时间禁止 saveLib 回写，否则空数组会覆盖真实歌单
+state.libLoaded = false;
 state.queue = null;
 state.view = 'search';
 state.plCur = '';
@@ -1855,6 +1860,10 @@ let libSaveTimer = null;
 function saveLib(delay) {
   clearTimeout(libSaveTimer);
   libSaveTimer = setTimeout(() => {
+    // 关键：loadLib 尚未完成时 state.playlists 还是初始空数组，
+    // 此时任何回写（如启动时 playing 事件触发 pushHistory）都会把磁盘上的歌单清空。
+    // 未就绪就放弃这次写盘，待 loadLib 读到的真实数据就位后再写。
+    if (state.libLoaded !== true) return;
     try {
       const p = window.baba.saveSettings({
         playlists: state.playlists,
@@ -1874,12 +1883,18 @@ async function loadLib() {
   } catch (e) {
     s = null;
   }
-  if (!s) return;
+  if (!s) {
+    // 读配置失败也要开闸，否则用户之后新建的歌单永远写不进磁盘
+    state.libLoaded = true;
+    return;
+  }
   state.playlists = Array.isArray(s.playlists) ? s.playlists : [];
   if (!state.playlists.some((p) => p.id === DEFAULT_PL_ID)) {
     state.playlists.unshift({ id: DEFAULT_PL_ID, name: '默认歌单', from: 'local', createdAt: 0, songs: [] });
   }
   state.history = Array.isArray(s.history) ? s.history : [];
+  // 真实歌单已就位，才允许 saveLib 回写
+  state.libLoaded = true;
   renderPlIndex();
   renderHistory();
   syncFavBtn();
@@ -2815,6 +2830,154 @@ async function restoreResume() {
     toast('已恢复到歌单「' + plName + '」，点播放键开始', 3600);
   }
 }
+
+/* ---------------- 外部控制接口（点歌台 HTTP API 用） ----------------
+   保持独立于界面按钮：外部点歌只接管「现在播什么」，不模拟点击。 */
+function __bbExternalItem(p) {
+  const srcs = (p.sources || []).filter((s) => s && s.platform && s.id);
+  if (!srcs.length) return null;
+  return {
+    key: String(srcs[0].platform) + '|' + String(srcs[0].id),
+    name: String(p.name || ''),
+    artists: String(p.artists || ''),
+    album: String(p.album || ''),
+    duration: Number(p.duration) || 0,
+    sources: srcs.map((s, i) => ({
+      platform: String(s.platform), id: String(s.id),
+      duration: Number(s.duration) || 0,
+      platformRank: Number(s.platformRank || s.rank || i),
+      name: String(s.name || p.name || ''), alt: 0,
+    })),
+  };
+}
+
+async function __bbExternalPlay(p) {
+  p = p || {};
+  if (!p.name) return { ok: false, reason: '缺少歌名' };
+  let item = __bbExternalItem(p);
+  // 点歌台只给「歌名 + 歌手」的免源模式：由 BBMusic 自己聚合搜索、打分、选最优，
+  // 不再要求调用方内嵌 Node / bbcli.js，安装包更小，也不会出现「有歌名没源就报错」。
+  if (!item) {
+    const kw = String(p.keyword || [p.name, p.artists].filter(Boolean).join(' ')).trim();
+    if (!kw) return { ok: false, reason: '没有候选音源' };
+    let sr = null;
+    try {
+      sr = await window.baba.search(kw, { sortMode: 'match' });
+    } catch (e) {
+      return { ok: false, reason: '搜索失败：' + String((e && e.message) || e) };
+    }
+    const list = ((sr && sr.list) || []).filter((x) => x && x.sources && x.sources.length);
+    if (!list.length) {
+      const why = (sr && sr.errors && sr.errors.length) ? '（' + sr.errors.join('；') + '）' : '';
+      return { ok: false, reason: '没有搜到可播放的音源' + why };
+    }
+    const best = list[0];
+    item = __bbExternalItem({
+      name: best.name || p.name,
+      artists: best.artists || p.artists || '',
+      album: best.album || '',
+      duration: best.duration || 0,
+      sources: best.sources.map((s, i) => ({
+        platform: s.platform, id: s.id,
+        duration: s.duration || best.duration || 0, rank: i,
+      })),
+    });
+    if (!item) return { ok: false, reason: '没有候选音源' };
+    // 后续日志 / 状态里显示的是搜索命中的真实歌名与歌手
+    p = Object.assign({}, p, {
+      name: item.name, artists: item.artists,
+      album: item.album, duration: item.duration,
+    });
+  }
+  if (typeof tryPlayFrom !== 'function') return { ok: false, reason: '播放内核未就绪' };
+  try { state.playMode = 'order'; } catch (e) {}
+  try { if (p.prefer && p.prefer !== 'all') state.prefer = p.prefer; } catch (e) {}
+  state.restorePos = 0;
+  state.current = item;
+  state.queue = [item];
+  state.srcIndex = 0;
+  state.nowItemKey = null;
+  state.badSrc = {};
+  state.playSeq = (state.playSeq || 0) + 1;
+  const mySeq = state.playSeq;
+  try { if (typeof updateNowPlaying === 'function') updateNowPlaying(item); } catch (e) {}
+  try { if (typeof renderList === 'function') renderList(); } catch (e) {}
+
+  let playErr = null;
+  Promise.resolve(tryPlayFrom(0, null, mySeq)).catch((e) => {
+    playErr = String((e && e.message) || e);
+  });
+  const t0 = Date.now();
+  while (Date.now() - t0 < 15000) {
+    if (state.playSeq !== mySeq) return { ok: false, reason: '已被新的点歌顶掉' };
+    if (audio.error) return { ok: false, reason: 'player-error', code: audio.error.code };
+    if (audio.currentTime > 0.15) {
+      return {
+        ok: true, name: item.name,
+        src: String(audio.src || '').slice(0, 140),
+        t: audio.currentTime, d: audio.duration || 0,
+        platform: (item.sources.find((s) => String(audio.src || '').indexOf(String(s.id)) >= 0) || {}).platform || '',
+      };
+    }
+    if (playErr) return { ok: false, reason: playErr };
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return {
+    ok: false, reason: '起播超时（可能需会员或全部音源不可用）',
+    src: String(audio.src || '').slice(0, 120),
+    t: audio.currentTime, d: audio.duration || 0, paused: audio.paused,
+  };
+}
+
+function __bbExternalStatus() {
+  if (typeof audio === 'undefined' || !audio) return { ok: false, reason: 'no audio' };
+  const cur = state && state.current;
+  return {
+    ok: true,
+    p: !audio.paused, t: audio.currentTime || 0, d: audio.duration || 0,
+    ended: !!audio.ended, err: audio.error ? audio.error.code : null,
+    rs: audio.readyState || 0, vol: audio.volume,
+    name: cur ? cur.name : '', key: cur ? String(cur.key || '') : '',
+    seq: state ? state.playSeq : 0,
+  };
+}
+
+function __bbExternalPause() {
+  try { audio.pause(); if (typeof setPlaying === 'function') setPlaying(false); } catch (e) {}
+  return { ok: true };
+}
+
+function __bbExternalResume() {
+  if (!audio.src) return { ok: false, reason: '当前没有音源' };
+  const p = audio.play();
+  if (p && p.catch) p.catch(() => {});
+  return { ok: true };
+}
+
+function __bbExternalStop() {
+  try { audio.pause(); } catch (e) {}
+  try { if (typeof unloadAudio === 'function') unloadAudio(); } catch (e) {}
+  return { ok: true };
+}
+
+function __bbExternalVolume(p) {
+  p = p || {};
+  const v = clamp01(Number(p.value !== undefined ? p.value : p.volume));
+  state.volume = v;
+  audio.volume = v;
+  if ($('volume')) $('volume').value = String(Math.round(v * 100));
+  try { if (window.baba && window.baba.saveSettings) window.baba.saveSettings({ volume: v }); } catch (e) {}
+  return { ok: true, volume: v };
+}
+
+window.__bbExternalControl = {
+  play: __bbExternalPlay,
+  status: __bbExternalStatus,
+  pause: __bbExternalPause,
+  resume: __bbExternalResume,
+  stop: __bbExternalStop,
+  volume: __bbExternalVolume,
+};
 
 // 歌单/历史加载完再恢复，否则「所在歌单」可能还没就位
 loadLibSafeThenRestore();

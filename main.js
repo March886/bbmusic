@@ -13,6 +13,7 @@ const {
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const http = require('http');
 const netease = require('./apis/netease');
 const qq = require('./apis/qq');
 const kuwo = require('./apis/kuwo');
@@ -23,6 +24,76 @@ const durationCache = new Map();
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+/* ---------------- 外部播放控制 API ----------------
+   点歌台等外部程序只发 localhost HTTP 命令，不依赖 CDP / 调试端口。
+   默认只绑定 127.0.0.1，端口可用 BBMUSIC_CONTROL_PORT 覆盖。 */
+const CONTROL_PORT = Number(process.env.BBMUSIC_CONTROL_PORT) || 17890;
+let controlServer = null;
+
+function controlPayload(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      if (!body) return resolve({});
+      try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
+    });
+    req.on('error', reject);
+  });
+}
+
+function callControl(method, payload) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return Promise.resolve({ ok: false, reason: '播放器窗口未就绪' });
+  }
+  const raw = JSON.stringify(payload || {}).replace(/</g, '\\u003c');
+  const code =
+    '(async () => { const c = window.__bbExternalControl;' +
+    ' if (!c || typeof c.' + method + ' !== "function")' +
+    ' return { ok: false, reason: "控制接口未就绪" };' +
+    ' return await c.' + method + '(' + raw + '); })()';
+  return mainWindow.webContents.executeJavaScript(code, true);
+}
+
+function startControlServer() {
+  if (controlServer) return;
+  const routes = {
+    '/play': 'play', '/status': 'status', '/pause': 'pause',
+    '/resume': 'resume', '/stop': 'stop', '/volume': 'volume',
+  };
+  const server = http.createServer(async (req, res) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      if (u.pathname === '/ping') {
+        res.end(JSON.stringify({ ok: true, name: 'BBMusic', control: 'http', port: CONTROL_PORT }));
+        return;
+      }
+      const method = routes[u.pathname];
+      if (!method || (req.method !== 'POST' && req.method !== 'GET')) {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ ok: false, reason: 'unknown endpoint' }));
+        return;
+      }
+      let payload = req.method === 'POST' ? await controlPayload(req) : {};
+      if (method === 'volume' && typeof payload === 'number') payload = { value: payload };
+      const result = await callControl(method, payload);
+      res.end(JSON.stringify(result || { ok: false, reason: 'empty result' }));
+    } catch (e) {
+      res.statusCode = 500;
+      res.end(JSON.stringify({ ok: false, reason: String(e && e.message || e) }));
+    }
+  });
+  server.on('error', (e) => {
+    console.error('[control] HTTP 服务启动失败:', e && e.message);
+  });
+  server.listen(CONTROL_PORT, '127.0.0.1', () => {
+    console.log('[control] BBMusic HTTP 控制接口: http://127.0.0.1:' + CONTROL_PORT);
+  });
+  controlServer = server;
+}
 
 let mainWindow = null;
 let tray = null;
@@ -2604,6 +2675,7 @@ app.whenReady().then(() => {
   ipcMain.on('player:now', (e, info) => applyNowPlaying(info));
 
   createWindow();
+  startControlServer();
   createTray();
   // 桌面歌词锁成鼠标穿透后，靠这个组合键在托盘之外也能解回来
   // 候选键位逐个尝试：Ctrl+Alt+L 被别的软件抢走时自动降级到备用键
@@ -2621,6 +2693,12 @@ app.on('before-quit', () => {
   app.isQuitting = true;
   try {
     globalShortcut.unregisterAll();
+  } catch (e) {
+    /* 退出阶段忽略 */
+  }
+  try {
+    if (controlServer) controlServer.close();
+    controlServer = null;
   } catch (e) {
     /* 退出阶段忽略 */
   }
