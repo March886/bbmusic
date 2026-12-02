@@ -1,6 +1,6 @@
 {
   "name": "bbmusic",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "BBMusic - 多平台聚合音乐播放器",
   "author": "粑粑超人",
   "main": "main.js",

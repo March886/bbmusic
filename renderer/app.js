@@ -2908,10 +2908,15 @@ async function __bbExternalPlay(p) {
     playErr = String((e && e.message) || e);
   });
   const t0 = Date.now();
+  // 上一首播完后 audio.currentTime 仍停在结尾，直接判 >0.15 会把「新歌还没 load」
+  // 误当成「已经起播」，于是点歌台刚开下一首就被当成本首已播完。
+  // 必须观察到时间轴回到 0 附近，再等它真正往前走。
+  let sawZero = false;
   while (Date.now() - t0 < 15000) {
     if (state.playSeq !== mySeq) return { ok: false, reason: '已被新的点歌顶掉' };
     if (audio.error) return { ok: false, reason: 'player-error', code: audio.error.code };
-    if (audio.currentTime > 0.15) {
+    if (audio.currentTime <= 0.15) sawZero = true;
+    if (sawZero && audio.currentTime > 0.15) {
       return {
         ok: true, name: item.name,
         src: String(audio.src || '').slice(0, 140),
